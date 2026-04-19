@@ -536,8 +536,66 @@ func TestSessionsSend_ValidSend(t *testing.T) {
 	if msg.Content != "hello target" {
 		t.Fatalf("bus message content mismatch: %q", msg.Content)
 	}
-	if msg.ChatID != targetKey {
-		t.Fatalf("bus message chatID mismatch: %q", msg.ChatID)
+	if msg.SessionKey != targetKey {
+		t.Fatalf("bus message sessionKey mismatch: %q", msg.SessionKey)
+	}
+}
+
+func TestSessionsSend_PropagatesOriginRouting(t *testing.T) {
+	ms := newMockSessionStore()
+	targetKey := "agent:" + sessTestAgentID + ":ws:direct:target"
+	ms.seed(targetKey, nil, "")
+
+	msgBus := bus.New()
+	tool := NewSessionsSendTool()
+	tool.SetSessionStore(ms)
+	tool.SetMessageBus(msgBus)
+
+	ctx := agentCtxWithSandbox(sessTestAgentID, "agent:"+sessTestAgentID+":ws:direct:current")
+	ctx = WithToolChannel(ctx, "telegram")
+	ctx = WithToolChatID(ctx, "12345")
+	ctx = WithToolPeerKind(ctx, "direct")
+	ctx = WithToolLocalKey(ctx, "12345:thread:7")
+	ctx = store.WithSenderID(ctx, "386246614")
+	ctx = store.WithRole(ctx, store.RoleOwner)
+
+	res := tool.Execute(ctx, map[string]any{
+		"session_key": targetKey,
+		"message":     "hello target",
+	})
+	if res.IsError {
+		t.Fatalf("unexpected error: %s", res.ForLLM)
+	}
+
+	readCtx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+	msg, ok := msgBus.ConsumeInbound(readCtx)
+	if !ok {
+		t.Fatal("expected inbound message on bus")
+	}
+	if msg.Channel != ChannelSystem {
+		t.Fatalf("channel = %q, want %q", msg.Channel, ChannelSystem)
+	}
+	if msg.ChatID != "12345" {
+		t.Fatalf("chatID = %q, want 12345", msg.ChatID)
+	}
+	if msg.Metadata[MetaOriginChannel] != "telegram" {
+		t.Fatalf("origin channel = %q", msg.Metadata[MetaOriginChannel])
+	}
+	if msg.Metadata[MetaOriginChatID] != "12345" {
+		t.Fatalf("origin chat = %q", msg.Metadata[MetaOriginChatID])
+	}
+	if msg.Metadata[MetaOriginPeerKind] != "direct" {
+		t.Fatalf("origin peer kind = %q", msg.Metadata[MetaOriginPeerKind])
+	}
+	if msg.Metadata[MetaOriginLocalKey] != "12345:thread:7" {
+		t.Fatalf("origin local key = %q", msg.Metadata[MetaOriginLocalKey])
+	}
+	if msg.Metadata[MetaOriginSenderID] != "386246614" {
+		t.Fatalf("origin sender = %q", msg.Metadata[MetaOriginSenderID])
+	}
+	if msg.Metadata[MetaOriginRole] != store.RoleOwner {
+		t.Fatalf("origin role = %q", msg.Metadata[MetaOriginRole])
 	}
 }
 

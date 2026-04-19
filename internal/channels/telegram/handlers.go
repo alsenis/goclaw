@@ -631,6 +631,51 @@ func (c *Channel) handleMessage(ctx context.Context, update telego.Update) {
 		}
 	}
 
+	if !isGroup && c.codexSessionControlEnabled() {
+		controlSessionKey := c.controlSessionKey(chatIDStr, localKey, false)
+		if c.handleSelectedCodexThreadMessage(ctx, controlSessionKey, localKey, content, mediaFiles) {
+			return
+		}
+	}
+
+	if !isGroup && c.sessionControlEnabled() {
+		controlSessionKey := c.controlSessionKey(chatIDStr, localKey, false)
+		selectedSessionKey, selectedSessionData := c.selectedSessionData(ctx, controlSessionKey)
+		if selectedSessionKey != "" && selectedSessionData == nil {
+			if err := c.clearSelectedSessionKey(ctx, controlSessionKey); err != nil {
+				slog.Warn("telegram: failed to clear stale selected session", "session", selectedSessionKey, "error", err)
+			}
+			selectedSessionKey = ""
+		}
+		if selectedSessionKey != "" && selectedSessionKey != controlSessionKey {
+			injectMeta := make(map[string]string, len(metadata)+6)
+			for k, v := range metadata {
+				injectMeta[k] = v
+			}
+			injectMeta[tools.MetaOriginChannel] = c.Name()
+			injectMeta[tools.MetaOriginChatID] = chatIDStr
+			injectMeta[tools.MetaOriginPeerKind] = peerKind
+			injectMeta[tools.MetaOriginLocalKey] = localKey
+			injectMeta[tools.MetaOriginUserID] = userID
+			injectMeta[tools.MetaOriginSenderID] = senderID
+			c.Bus().PublishInbound(bus.InboundMessage{
+				Channel:      tools.ChannelSystem,
+				SenderID:     "system:session_control",
+				ChatID:       chatIDStr,
+				Content:      finalContent,
+				Media:        mediaFiles,
+				SessionKey:   selectedSessionKey,
+				PeerKind:     peerKind,
+				UserID:       userID,
+				HistoryLimit: c.HistoryLimit(),
+				ToolAllow:    topicCfg.tools,
+				TenantID:     c.TenantID(),
+				Metadata:     injectMeta,
+			})
+			return
+		}
+	}
+
 	c.Bus().PublishInbound(bus.InboundMessage{
 		Channel:      c.Name(),
 		SenderID:     senderID,

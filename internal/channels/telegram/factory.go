@@ -7,6 +7,7 @@ import (
 	"github.com/nextlevelbuilder/goclaw/internal/audio"
 	"github.com/nextlevelbuilder/goclaw/internal/bus"
 	"github.com/nextlevelbuilder/goclaw/internal/channels"
+	"github.com/nextlevelbuilder/goclaw/internal/codexcontrol"
 	"github.com/nextlevelbuilder/goclaw/internal/config"
 	"github.com/nextlevelbuilder/goclaw/internal/store"
 )
@@ -49,18 +50,26 @@ func Factory(name string, creds json.RawMessage, cfg json.RawMessage,
 
 // FactoryWithStores returns a ChannelFactory that includes optional stores via functional options.
 func FactoryWithStores(agentStore store.AgentStore, configPermStore store.ConfigPermissionStore, teamStore store.TeamStore, subagentTaskStore store.SubagentTaskStore, pendingStore store.PendingMessageStore) channels.ChannelFactory {
-	return FactoryWithStoresAndAudio(agentStore, configPermStore, teamStore, subagentTaskStore, pendingStore, nil)
+	return FactoryWithStoresAndRuntime(agentStore, configPermStore, teamStore, subagentTaskStore, pendingStore, nil, nil, nil, nil)
 }
 
 // FactoryWithStoresAndAudio returns a ChannelFactory with all stores and STT support.
 func FactoryWithStoresAndAudio(agentStore store.AgentStore, configPermStore store.ConfigPermissionStore, teamStore store.TeamStore, subagentTaskStore store.SubagentTaskStore, pendingStore store.PendingMessageStore, audioMgr *audio.Manager) channels.ChannelFactory {
+	return FactoryWithStoresAndRuntime(agentStore, configPermStore, teamStore, subagentTaskStore, pendingStore, nil, nil, nil, audioMgr)
+}
+
+// FactoryWithStoresAndRuntime returns a ChannelFactory with Telegram session control dependencies.
+func FactoryWithStoresAndRuntime(agentStore store.AgentStore, configPermStore store.ConfigPermissionStore, teamStore store.TeamStore, subagentTaskStore store.SubagentTaskStore, pendingStore store.PendingMessageStore, sessionStore store.SessionStore, activity SessionActivityChecker, codexClient *codexcontrol.Client, audioMgr *audio.Manager) channels.ChannelFactory {
 	return func(name string, creds json.RawMessage, cfg json.RawMessage,
 		msgBus *bus.MessageBus, pairingSvc store.PairingStore) (channels.Channel, error) {
 		return buildChannel(name, creds, cfg, msgBus, pairingSvc, audioMgr,
 			WithAgentStore(agentStore),
+			WithSessionStore(sessionStore),
+			WithCodexControlClient(codexClient),
 			WithConfigPermStore(configPermStore),
 			WithTeamStore(teamStore),
 			WithSubagentTaskStore(subagentTaskStore),
+			WithSessionActivityChecker(activity),
 			WithPendingMessageStore(pendingStore),
 		)
 	}

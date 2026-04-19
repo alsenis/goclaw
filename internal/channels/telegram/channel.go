@@ -17,6 +17,7 @@ import (
 	"github.com/nextlevelbuilder/goclaw/internal/audio"
 	"github.com/nextlevelbuilder/goclaw/internal/bus"
 	"github.com/nextlevelbuilder/goclaw/internal/channels"
+	"github.com/nextlevelbuilder/goclaw/internal/codexcontrol"
 	"github.com/nextlevelbuilder/goclaw/internal/config"
 	"github.com/nextlevelbuilder/goclaw/internal/store"
 )
@@ -30,9 +31,12 @@ type Channel struct {
 	transport         *http.Transport
 	ipv4Once          sync.Once                   // guards enableIPv4Only to prevent data race
 	agentStore        store.AgentStore            // for agent key lookup (nil if not configured)
+	sessionStore      store.SessionStore          // for Telegram session control commands (nil if not configured)
+	codexControl      *codexcontrol.Client        // optional native Codex CLI bridge client
 	configPermStore   store.ConfigPermissionStore // for group file writer management (nil if not configured)
 	teamStore         store.TeamStore             // for /tasks, /task_detail commands (nil if not configured)
 	subagentTaskStore store.SubagentTaskStore     // for /subagents, /subagent commands (nil if not configured)
+	sessionActivity   SessionActivityChecker      // reports whether a selected session is currently running
 	placeholders      sync.Map                    // localKey string → messageID int
 	stopThinking      sync.Map                    // localKey string → *thinkingCancel
 	typingCtrls       sync.Map                    // localKey string → *typing.Controller
@@ -56,6 +60,11 @@ type thinkingCancel struct {
 	fn context.CancelFunc
 }
 
+// SessionActivityChecker reports whether a session currently has active work in the scheduler.
+type SessionActivityChecker interface {
+	IsSessionActive(sessionKey string) bool
+}
+
 func (c *thinkingCancel) Cancel() {
 	if c != nil && c.fn != nil {
 		c.fn()
@@ -68,6 +77,14 @@ type Option func(*Channel)
 // WithAgentStore sets the agent store for agent key resolution.
 func WithAgentStore(s store.AgentStore) Option { return func(c *Channel) { c.agentStore = s } }
 
+// WithSessionStore sets the session store for Telegram session control commands.
+func WithSessionStore(s store.SessionStore) Option { return func(c *Channel) { c.sessionStore = s } }
+
+// WithCodexControlClient sets the native Codex CLI bridge client for Telegram control commands.
+func WithCodexControlClient(client *codexcontrol.Client) Option {
+	return func(c *Channel) { c.codexControl = client }
+}
+
 // WithConfigPermStore sets the config permission store for group file writer management.
 func WithConfigPermStore(s store.ConfigPermissionStore) Option {
 	return func(c *Channel) { c.configPermStore = s }
@@ -79,6 +96,11 @@ func WithTeamStore(s store.TeamStore) Option { return func(c *Channel) { c.teamS
 // WithSubagentTaskStore sets the subagent task store for /subagents, /subagent commands.
 func WithSubagentTaskStore(s store.SubagentTaskStore) Option {
 	return func(c *Channel) { c.subagentTaskStore = s }
+}
+
+// WithSessionActivityChecker sets the activity checker used by /status and /sessions.
+func WithSessionActivityChecker(a SessionActivityChecker) Option {
+	return func(c *Channel) { c.sessionActivity = a }
 }
 
 // WithPendingMessageStore sets the pending message store for group history buffering.

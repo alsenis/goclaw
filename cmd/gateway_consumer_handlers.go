@@ -383,6 +383,159 @@ func handleTeammateMessage(
 	return true
 }
 
+// handleSessionInjectedMessage routes a message into an existing target session
+// while sending the output back to the original channel/chat that initiated the injection.
+func handleSessionInjectedMessage(
+	ctx context.Context,
+	msg bus.InboundMessage,
+	deps *ConsumerDeps,
+) bool {
+	if msg.Channel != tools.ChannelSystem {
+		return false
+	}
+
+	targetSessionKey := strings.TrimSpace(msg.SessionKey)
+	if targetSessionKey == "" && msg.SenderID == "session_send_tool" {
+		targetSessionKey = strings.TrimSpace(msg.ChatID)
+	}
+	if targetSessionKey == "" {
+		return false
+	}
+
+	origChannel := msg.Metadata[tools.MetaOriginChannel]
+	origChatID := msg.Metadata[tools.MetaOriginChatID]
+	if origChannel == "" || origChatID == "" {
+		slog.Warn("session injection: missing origin routing", "sender", msg.SenderID, "session", targetSessionKey)
+		return true
+	}
+
+	// Inject tenant scope — same as processNormalMessage.
+	if msg.TenantID != uuid.Nil {
+		ctx = store.WithTenantID(ctx, msg.TenantID)
+	} else {
+		ctx = store.WithTenantID(ctx, store.MasterTenantID)
+	}
+
+	agentID := msg.AgentID
+	if agentID == "" {
+		var parsedAgentID string
+		parsedAgentID, _ = sessions.ParseSessionKey(targetSessionKey)
+		agentID = parsedAgentID
+	}
+	if agentID == "" {
+		slog.Warn("session injection: invalid target session", "session", targetSessionKey)
+		return true
+	}
+
+	agentLoop, err := deps.Agents.Get(ctx, agentID)
+	if err != nil {
+		slog.Warn("session injection: agent not found", "agent", agentID, "session", targetSessionKey, "error", err)
+		deps.MsgBus.PublishOutbound(bus.OutboundMessage{
+			Channel: origChannel,
+			ChatID:  origChatID,
+			Content: fmt.Sprintf("Target session is unavailable: %v", err),
+		})
+		return true
+	}
+
+	origPeerKind := msg.Metadata[tools.MetaOriginPeerKind]
+	if origPeerKind == "" {
+		origPeerKind = string(sessions.PeerDirect)
+	}
+	origLocalKey := msg.Metadata[tools.MetaOriginLocalKey]
+	origChannelType := resolveChannelType(deps.ChannelMgr, origChannel)
+	outMeta := buildAnnounceOutMeta(origLocalKey)
+	if origPeerKind == string(sessions.PeerGroup) {
+		if outMeta == nil {
+			outMeta = make(map[string]string)
+		}
+		if mid := msg.Metadata["message_id"]; mid != "" {
+			outMeta["reply_to_message_id"] = mid
+		}
+	}
+
+	controlUserID := msg.UserID
+	if controlUserID == "" {
+		controlUserID = msg.Metadata[tools.MetaOriginUserID]
+	}
+	runUserID := controlUserID
+	if deps.SessStore != nil {
+		if targetSession := deps.SessStore.Get(ctx, targetSessionKey); targetSession != nil && targetSession.UserID != "" {
+			runUserID = targetSession.UserID
+		}
+	}
+
+	enableStream := deps.ChannelMgr != nil && deps.ChannelMgr.IsStreamingChannel(origChannel, origPeerKind == string(sessions.PeerGroup))
+	blockReply := deps.ChannelMgr != nil && deps.ChannelMgr.ResolveBlockReply(origChannel, deps.Cfg.Gateway.BlockReply)
+	toolStatus := deps.Cfg.Gateway.ToolStatus == nil || *deps.Cfg.Gateway.ToolStatus
+	runID := fmt.Sprintf("session-inject-%s-%s", agentID, uuid.NewString()[:8])
+
+	chatIDForRun := origChatID
+	if origLocalKey != "" {
+		chatIDForRun = origLocalKey
+	}
+	if deps.ChannelMgr != nil {
+		deps.ChannelMgr.RegisterRun(runID, origChannel, chatIDForRun, msg.Metadata["message_id"], outMeta, msg.TenantID, enableStream, blockReply, toolStatus)
+	}
+
+	maxConcurrent := 1
+	if _, rest := sessions.ParseSessionKey(targetSessionKey); strings.Contains(rest, ":group:") {
+		maxConcurrent = 3
+	}
+
+	ptd := tools.NewPendingTeamDispatch()
+	schedCtx := tools.WithPendingTeamDispatch(ctx, ptd)
+	if rk := msg.Metadata["run_kind"]; rk != "" {
+		schedCtx = tools.WithRunKind(schedCtx, rk)
+	}
+
+	effectiveSenderID := msg.SenderID
+	if bus.IsInternalSender(effectiveSenderID) {
+		if realSender := msg.Metadata[tools.MetaOriginSenderID]; realSender != "" && !bus.IsInternalSender(realSender) {
+			effectiveSenderID = realSender
+		}
+	}
+	effectiveRole := msg.Metadata[tools.MetaOriginRole]
+
+	outCh := deps.Sched.ScheduleWithOpts(schedCtx, scheduler.LaneMain, agent.RunRequest{
+		SessionKey:   targetSessionKey,
+		Message:      msg.Content,
+		Media:        msg.Media,
+		Channel:      origChannel,
+		ChannelType:  origChannelType,
+		ChatID:       origChatID,
+		PeerKind:     origPeerKind,
+		LocalKey:     origLocalKey,
+		UserID:       runUserID,
+		SenderID:     effectiveSenderID,
+		Role:         effectiveRole,
+		SenderName:   resolveSenderName(msg),
+		RunID:        runID,
+		Stream:       enableStream,
+		HistoryLimit: msg.HistoryLimit,
+		ToolAllow:    msg.ToolAllow,
+	}, scheduler.ScheduleOpts{
+		MaxConcurrent: maxConcurrent,
+	})
+
+	dispatchScheduledOutcome(ctx, deps, outCh, ptd, scheduledRunContext{
+		AgentKey:          agentID,
+		Channel:           origChannel,
+		ChatID:            origChatID,
+		SessionKey:        targetSessionKey,
+		RunID:             runID,
+		PeerKind:          origPeerKind,
+		InboundContent:    msg.Content,
+		Metadata:          outMeta,
+		BlockReplyEnabled: blockReply,
+		TenantID:          msg.TenantID,
+		AgentUUID:         agentLoop.UUID(),
+		AgentOtherConfig:  agentLoop.OtherConfig(),
+	})
+
+	return true
+}
+
 // handleResetCommand processes /reset command: clears session history.
 // Returns true if the message was handled (caller should continue).
 func handleResetCommand(
@@ -397,18 +550,7 @@ func handleResetCommand(
 	if agentID == "" {
 		agentID = resolveAgentRoute(deps.Cfg, msg.Channel, msg.ChatID, msg.PeerKind)
 	}
-	peerKind := msg.PeerKind
-	if peerKind == "" {
-		peerKind = string(sessions.PeerDirect)
-	}
-	sessionKey := sessions.BuildScopedSessionKey(agentID, msg.Channel, sessions.PeerKind(peerKind), msg.ChatID)
-	if msg.Metadata[tools.MetaIsForum] == "true" && peerKind == string(sessions.PeerGroup) {
-		var topicID int
-		fmt.Sscanf(msg.Metadata[tools.MetaMessageThreadID], "%d", &topicID)
-		if topicID > 0 {
-			sessionKey = sessions.BuildGroupTopicSessionKey(agentID, msg.Channel, msg.ChatID, topicID)
-		}
-	}
+	sessionKey := resolveInboundSessionKey(deps.Cfg, msg, agentID)
 	ctx := store.WithTenantID(context.Background(), msg.TenantID)
 	deps.SessStore.Reset(ctx, sessionKey)
 	deps.SessStore.Save(ctx, sessionKey)
@@ -433,25 +575,7 @@ func handleStopCommand(
 	if agentID == "" {
 		agentID = resolveAgentRoute(deps.Cfg, msg.Channel, msg.ChatID, msg.PeerKind)
 	}
-	peerKind := msg.PeerKind
-	if peerKind == "" {
-		peerKind = string(sessions.PeerDirect)
-	}
-	sessionKey := sessions.BuildScopedSessionKey(agentID, msg.Channel, sessions.PeerKind(peerKind), msg.ChatID)
-	if msg.Metadata[tools.MetaIsForum] == "true" && peerKind == string(sessions.PeerGroup) {
-		var topicID int
-		fmt.Sscanf(msg.Metadata[tools.MetaMessageThreadID], "%d", &topicID)
-		if topicID > 0 {
-			sessionKey = sessions.BuildGroupTopicSessionKey(agentID, msg.Channel, msg.ChatID, topicID)
-		}
-	}
-	if msg.Metadata[tools.MetaDMThreadID] != "" && peerKind == string(sessions.PeerDirect) {
-		var threadID int
-		fmt.Sscanf(msg.Metadata[tools.MetaDMThreadID], "%d", &threadID)
-		if threadID > 0 {
-			sessionKey = sessions.BuildDMThreadSessionKey(agentID, msg.Channel, msg.ChatID, threadID)
-		}
-	}
+	sessionKey := resolveInboundSessionKey(deps.Cfg, msg, agentID)
 
 	// sessStore is referenced in the original code but not used in this branch beyond
 	// session key construction; kept as parameter for API consistency.

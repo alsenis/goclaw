@@ -62,6 +62,49 @@ func overrideSessionKeyFromLocalKey(sessionKey, localKey, agentID, channel, chat
 	return sessionKey
 }
 
+// resolveInboundSessionKey returns the canonical target session for an inbound message.
+// SessionKey override wins when present; otherwise the key is rebuilt from channel/chat scope.
+func resolveInboundSessionKey(cfg *config.Config, msg bus.InboundMessage, agentID string) string {
+	if msg.SessionKey != "" {
+		return msg.SessionKey
+	}
+	if agentID == "" {
+		agentID = msg.AgentID
+	}
+	if agentID == "" {
+		if parsedAgentID, _ := sessions.ParseSessionKey(msg.SessionKey); parsedAgentID != "" {
+			agentID = parsedAgentID
+		} else {
+			agentID = resolveAgentRoute(cfg, msg.Channel, msg.ChatID, msg.PeerKind)
+		}
+	}
+
+	peerKind := msg.PeerKind
+	if peerKind == "" {
+		peerKind = string(sessions.PeerDirect)
+	}
+	sessionKey := sessions.BuildScopedSessionKey(agentID, msg.Channel, sessions.PeerKind(peerKind), msg.ChatID)
+	if msg.Metadata[tools.MetaIsForum] == "true" && peerKind == string(sessions.PeerGroup) {
+		var topicID int
+		fmt.Sscanf(msg.Metadata[tools.MetaMessageThreadID], "%d", &topicID)
+		if topicID > 0 {
+			sessionKey = sessions.BuildGroupTopicSessionKey(agentID, msg.Channel, msg.ChatID, topicID)
+		}
+	}
+	if msg.Metadata[tools.MetaDMThreadID] != "" && peerKind == string(sessions.PeerDirect) {
+		var threadID int
+		fmt.Sscanf(msg.Metadata[tools.MetaDMThreadID], "%d", &threadID)
+		if threadID > 0 {
+			sessionKey = sessions.BuildDMThreadSessionKey(agentID, msg.Channel, msg.ChatID, threadID)
+		}
+	}
+	localKey := msg.Metadata["local_key"]
+	if localKey == "" {
+		localKey = msg.Metadata[tools.MetaOriginLocalKey]
+	}
+	return overrideSessionKeyFromLocalKey(sessionKey, localKey, agentID, msg.Channel, msg.ChatID, peerKind)
+}
+
 // extractSessionMetadata builds a metadata map from channel InboundMessage metadata.
 // Used to persist friendly names (display_name, username, chat_title) into sessions
 // and user profiles so the web UI can show human-readable labels.

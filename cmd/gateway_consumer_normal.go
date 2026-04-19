@@ -2,7 +2,6 @@ package cmd
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"log/slog"
 	"strings"
@@ -12,7 +11,6 @@ import (
 	"github.com/nextlevelbuilder/goclaw/internal/agent"
 	"github.com/nextlevelbuilder/goclaw/internal/bus"
 	"github.com/nextlevelbuilder/goclaw/internal/channels"
-	"github.com/nextlevelbuilder/goclaw/internal/channels/telegram/voiceguard"
 	"github.com/nextlevelbuilder/goclaw/internal/i18n"
 	"github.com/nextlevelbuilder/goclaw/internal/scheduler"
 	"github.com/nextlevelbuilder/goclaw/internal/sessions"
@@ -47,39 +45,11 @@ func processNormalMessage(
 		return
 	}
 
-	// Build session key based on scope config (matching TS buildAgentPeerSessionKey).
 	peerKind := msg.PeerKind
 	if peerKind == "" {
 		peerKind = string(sessions.PeerDirect) // default to DM
 	}
-	sessionKey := sessions.BuildScopedSessionKey(agentID, msg.Channel, sessions.PeerKind(peerKind), msg.ChatID)
-
-	// Thread-based isolation override (e.g. Slack DM threads, AI Panel)
-	if lk := msg.Metadata["local_key"]; lk != "" && strings.Contains(lk, ":thread:") {
-		parts := strings.SplitN(lk, ":thread:", 2)
-		if len(parts) == 2 {
-			sessionKey = sessions.BuildScopedThreadSessionKey(agentID, msg.Channel, sessions.PeerKind(peerKind), msg.ChatID, parts[1])
-		}
-	}
-
-	// Forum topic: override session key to isolate per-topic history.
-	// TS ref: buildTelegramGroupPeerId() in src/telegram/bot/helpers.ts
-	if msg.Metadata[tools.MetaIsForum] == "true" && peerKind == string(sessions.PeerGroup) {
-		var topicID int
-		fmt.Sscanf(msg.Metadata[tools.MetaMessageThreadID], "%d", &topicID)
-		if topicID > 0 {
-			sessionKey = sessions.BuildGroupTopicSessionKey(agentID, msg.Channel, msg.ChatID, topicID)
-		}
-	}
-
-	// DM thread: override session key to isolate per-thread history in private chats.
-	if msg.Metadata[tools.MetaDMThreadID] != "" && peerKind == string(sessions.PeerDirect) {
-		var threadID int
-		fmt.Sscanf(msg.Metadata[tools.MetaDMThreadID], "%d", &threadID)
-		if threadID > 0 {
-			sessionKey = sessions.BuildDMThreadSessionKey(agentID, msg.Channel, msg.ChatID, threadID)
-		}
-	}
+	sessionKey := resolveInboundSessionKey(deps.Cfg, msg, agentID)
 
 	// Group-scoped UserID: context files, memory, traces, and seeding scope.
 	// - Discord guilds: "guild:{guildID}:user:{senderID}" — per-user per-server,
@@ -397,127 +367,18 @@ func processNormalMessage(
 	}, scheduler.ScheduleOpts{
 		MaxConcurrent: maxConcurrent,
 	})
-
-	// Handle result asynchronously to not block the flush callback.
-	go func(agentKey, channel, chatID, session, rID, peerKind, inboundContent string, meta map[string]string, blockReplyEnabled bool, ptd *tools.PendingTeamDispatch, tenantID, agentUUID uuid.UUID, agentOtherConfig []byte) {
-		outcome := <-outCh
-
-		// Release team create lock — tasks already visible in DB, other goroutines can list.
-		ptd.ReleaseTeamLock()
-
-		// Post-turn: dispatch pending team tasks created during this turn.
-		if deps.PostTurn != nil {
-			for teamID, taskIDs := range ptd.Drain() {
-				if err := deps.PostTurn.ProcessPendingTasks(ctx, teamID, taskIDs); err != nil {
-					slog.Warn("post_turn: failed", "team_id", teamID, "error", err)
-				}
-			}
-		}
-
-		// Clean up run tracking (in case HandleAgentEvent didn't fire for terminal events)
-		if deps.ChannelMgr != nil {
-			deps.ChannelMgr.UnregisterRun(rID)
-		}
-
-		if outcome.Err != nil {
-			// Don't send error for cancelled runs (/stop command) —
-			// publish empty outbound to clean up thinking/typing indicators.
-			if errors.Is(outcome.Err, context.Canceled) {
-				slog.Info("inbound: run cancelled", "channel", channel, "session", session)
-				deps.MsgBus.PublishOutbound(bus.OutboundMessage{
-					Channel:  channel,
-					ChatID:   chatID,
-					Content:  "",
-					Metadata: meta,
-					TenantID: tenantID,
-					AgentID:  agentUUID,
-				})
-				return
-			}
-			slog.Error("inbound: agent run failed", "error", outcome.Err, "channel", channel)
-			// Suppress technical error text on public-facing channels (FB, Telegram, etc.)
-			// Empty Content still triggers placeholder/typing cleanup downstream.
-			errContent := formatAgentError(outcome.Err)
-			if deps.ChannelMgr != nil {
-				if ct := deps.ChannelMgr.ChannelTypeForName(channel); isExternalChannel(ct) {
-					slog.Info("inbound: suppressed error for external channel", "channel", channel, "type", ct)
-					errContent = ""
-				}
-			}
-			deps.MsgBus.PublishOutbound(bus.OutboundMessage{
-				Channel:  channel,
-				ChatID:   chatID,
-				Content:  errContent,
-				Metadata: meta,
-				TenantID: tenantID,
-				AgentID:  agentUUID,
-			})
-			return
-		}
-
-		// Suppress empty/NO_REPLY responses (matching TS normalize-reply.ts).
-		// Still publish an empty outbound so channels can clean up placeholder/thinking indicators.
-		if outcome.Result.Content == "" || agent.IsSilentReply(outcome.Result.Content) {
-			slog.Info("inbound: suppressed silent/empty reply",
-				"channel", channel,
-				"chat_id", chatID,
-				"session", session,
-			)
-			deps.MsgBus.PublishOutbound(bus.OutboundMessage{
-				Channel:  channel,
-				ChatID:   chatID,
-				Content:  "",
-				Metadata: meta,
-				TenantID: tenantID,
-				AgentID:  agentUUID,
-			})
-			return
-		}
-
-		// Dedup: if block replies were delivered and the final content matches the last
-		// block reply, suppress the final message to avoid duplicate delivery.
-		// Only applies when blockReply is enabled (otherwise nothing was delivered).
-		if blockReplyEnabled && outcome.Result.BlockReplies > 0 && outcome.Result.Content == outcome.Result.LastBlockReply && len(outcome.Result.Media) == 0 {
-			slog.Debug("inbound: dedup final message (matches last block reply)",
-				"channel", channel, "run_id", rID)
-			deps.MsgBus.PublishOutbound(bus.OutboundMessage{
-				Channel:  channel,
-				ChatID:   chatID,
-				Content:  "",
-				Metadata: meta,
-				TenantID: tenantID,
-				AgentID:  agentUUID,
-			})
-			return
-		}
-
-		// Sanitize voice agent replies: replace technical errors with user-friendly fallback.
-		replyContent := voiceguard.SanitizeReply(
-			deps.Cfg.Channels.Telegram.VoiceAgentID, agentKey,
-			channel, peerKind, inboundContent, outcome.Result.Content,
-			deps.Cfg.Channels.Telegram.AudioGuardFallbackTranscript,
-			deps.Cfg.Channels.Telegram.AudioGuardFallbackNoTranscript,
-			deps.Cfg.Channels.Telegram.AudioGuardErrorMarkers,
-		)
-
-		// Publish response back to the channel
-		outMsg := bus.OutboundMessage{
-			Channel:          channel,
-			ChatID:           chatID,
-			Content:          replyContent,
-			Metadata:         meta,
-			TenantID:         tenantID,
-			AgentID:          agentUUID,
-			AgentOtherConfig: agentOtherConfig,
-		}
-
-		appendMediaToOutbound(&outMsg, outcome.Result.Media)
-
-		deps.MsgBus.PublishOutbound(outMsg)
-
-		// Auto-set followup when lead agent replies on a real channel with in_progress tasks.
-		if deps.TeamStore != nil && channel != tools.ChannelSystem && channel != tools.ChannelTeammate && channel != tools.ChannelDashboard {
-			go autoSetFollowup(ctx, deps.TeamStore, deps.AgentStore, agentKey, channel, chatID, replyContent)
-		}
-	}(agentID, msg.Channel, msg.ChatID, sessionKey, runID, peerKind, msg.Content, outMeta, blockReply, ptd, msg.TenantID, agentLoop.UUID(), agentLoop.OtherConfig())
+	dispatchScheduledOutcome(ctx, deps, outCh, ptd, scheduledRunContext{
+		AgentKey:          agentID,
+		Channel:           msg.Channel,
+		ChatID:            msg.ChatID,
+		SessionKey:        sessionKey,
+		RunID:             runID,
+		PeerKind:          peerKind,
+		InboundContent:    msg.Content,
+		Metadata:          outMeta,
+		BlockReplyEnabled: blockReply,
+		TenantID:          msg.TenantID,
+		AgentUUID:         agentLoop.UUID(),
+		AgentOtherConfig:  agentLoop.OtherConfig(),
+	})
 }

@@ -125,6 +125,9 @@ func consumeInboundMessages(ctx context.Context, msgBus *bus.MessageBus, agents 
 		if handleTeammateMessage(ctx, msg, deps) {
 			continue
 		}
+		if handleSessionInjectedMessage(ctx, msg, deps) {
+			continue
+		}
 		if handleResetCommand(msg, deps) {
 			continue
 		}

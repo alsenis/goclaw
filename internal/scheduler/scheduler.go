@@ -158,6 +158,17 @@ func (s *Scheduler) HasActiveSessionsForAgent(agentID string) bool {
 	return false
 }
 
+// IsSessionActive reports whether the session currently has at least one active run.
+func (s *Scheduler) IsSessionActive(sessionKey string) bool {
+	s.mu.RLock()
+	sq, ok := s.sessions[sessionKey]
+	s.mu.RUnlock()
+	if !ok {
+		return false
+	}
+	return sq.IsActive()
+}
+
 // LaneStats returns utilization metrics for all lanes.
 func (s *Scheduler) LaneStats() []LaneStats {
 	return s.lanes.AllStats()

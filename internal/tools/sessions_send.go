@@ -113,17 +113,33 @@ func (t *SessionsSendTool) Execute(ctx context.Context, args map[string]any) *Re
 	// in a group chat) instead of being blocked by the synthetic sender
 	// rule at config_permission_store.go (#915).
 	sendMeta := map[string]string{}
+	if originChannel := ToolChannelFromCtx(ctx); originChannel != "" {
+		sendMeta[MetaOriginChannel] = originChannel
+	}
+	if originChatID := ToolChatIDFromCtx(ctx); originChatID != "" {
+		sendMeta[MetaOriginChatID] = originChatID
+	}
+	if originPeerKind := ToolPeerKindFromCtx(ctx); originPeerKind != "" {
+		sendMeta[MetaOriginPeerKind] = originPeerKind
+	}
+	if originLocalKey := ToolLocalKeyFromCtx(ctx); originLocalKey != "" {
+		sendMeta[MetaOriginLocalKey] = originLocalKey
+	}
 	if actorSender := store.SenderIDFromContext(ctx); actorSender != "" {
 		sendMeta[MetaOriginSenderID] = actorSender
 	}
+	if role := store.RoleFromContext(ctx); role != "" {
+		sendMeta[MetaOriginRole] = role
+	}
 	t.msgBus.PublishInbound(bus.InboundMessage{
-		Channel:  "system",
-		SenderID: "session_send_tool",
-		ChatID:   sessionKey,
-		Content:  message,
-		PeerKind: "direct",
-		TenantID: store.TenantIDFromContext(ctx),
-		Metadata: sendMeta,
+		Channel:    ChannelSystem,
+		SenderID:   "session_send_tool",
+		ChatID:     ToolChatIDFromCtx(ctx),
+		Content:    message,
+		SessionKey: sessionKey,
+		PeerKind:   ToolPeerKindFromCtx(ctx),
+		TenantID:   store.TenantIDFromContext(ctx),
+		Metadata:   sendMeta,
 	})
 
 	out, _ := json.Marshal(map[string]any{
